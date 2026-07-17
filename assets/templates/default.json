@@ -1,0 +1,28 @@
+{
+  "name": "Default Dark",
+  "fonts": [
+    "Inter",
+    "Roboto"
+  ],
+  "colors": {
+    "header": "#FFFFFF",
+    "subtitle": "#FFCC00",
+    "shadow": "#000000"
+  },
+  "badgePack": "default",
+  "headerStyle": {
+    "font": "Inter",
+    "size": 36,
+    "weight": "bold",
+    "shadow": true,
+    "alignment": "center"
+  },
+  "subtitleStyle": {
+    "font": "Inter",
+    "size": 24,
+    "color": "#FFCC00",
+    "animation": "Pop + Bounce"
+  },
+  "safeArea": true,
+  "musicVolume": 0.5
+}

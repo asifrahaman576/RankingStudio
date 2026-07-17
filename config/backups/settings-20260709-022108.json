@@ -1,0 +1,7 @@
+{
+  "ffmpegPath": "ffmpeg",
+  "ytDlpPath": "yt-dlp",
+  "cacheDirectory": "runtime/cache",
+  "autosaveInterval": 300,
+  "defaultBitrate": "12000k"
+}
