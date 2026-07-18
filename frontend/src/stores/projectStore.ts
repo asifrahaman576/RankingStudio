@@ -65,6 +65,7 @@ export interface ProjectStoreActions {
   setDirty: (dirty: boolean) => void;
   assignAsset: (slotId: string, asset: any) => void;
   clearAsset: (slotId: string) => void;
+  duplicateSlot: (srcSlotId: string, destSlotId: string) => Promise<void>;
 
   // ── Centralized Actions (Non-persisted) ──────────────────────────────────────
   saveHistoryStep: () => void;
@@ -379,6 +380,58 @@ export const useProjectStore = create<FullStore>()(
           },
           isDirty: true
         });
+      },
+
+      duplicateSlot: async (srcSlotId, destSlotId) => {
+        const state = get();
+        const srcSlot = state.content.slots.find((s) => s.id === srcSlotId);
+        if (!srcSlot) return;
+        
+        set({
+          content: {
+            ...state.content,
+            slots: state.content.slots.map((slot) =>
+              slot.id === destSlotId
+                ? {
+                    ...slot,
+                    assetId: srcSlot.assetId,
+                    assetUrl: srcSlot.assetUrl,
+                    localPath: srcSlot.localPath,
+                    rankBadge: srcSlot.rankBadge,
+                    subtitle: srcSlot.subtitle,
+                    trim: { ...srcSlot.trim },
+                    crop: { ...srcSlot.crop },
+                    volume: srcSlot.volume,
+                    rankEmoji: srcSlot.rankEmoji,
+                    rankText: srcSlot.rankText,
+                    rankTitle: srcSlot.rankTitle,
+                    narrationText: srcSlot.narrationText,
+                    narrationStatus: srcSlot.narrationStatus,
+                    narrationError: srcSlot.narrationError,
+                    narrationVolume: srcSlot.narrationVolume,
+                    originalVideoVolume: srcSlot.originalVideoVolume,
+                    backgroundMusicVolume: srcSlot.backgroundMusicVolume,
+                    narrationDuration: srcSlot.narrationDuration
+                  }
+                : slot
+            )
+          },
+          isDirty: true
+        });
+
+        try {
+          const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
+          const res = await fetch(`${API_BASE_URL}/api/projects/${state.uuid}/slots/duplicate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ src_slot_id: srcSlotId, dest_slot_id: destSlotId })
+          });
+          if (!res.ok) {
+            console.error('Failed to duplicate AI assets on backend');
+          }
+        } catch (e) {
+          console.error('Error duplicating AI assets on backend', e);
+        }
       },
 
       // ── Centralized History Actions ──────────────────────────────────────────

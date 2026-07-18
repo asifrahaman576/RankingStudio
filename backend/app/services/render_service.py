@@ -14,7 +14,9 @@ from app.services.audio_pipeline import AudioPipeline
 from app.services.render_compiler import RenderCompiler
 from app.services.export_pipeline import ExportPipeline
 from app.services.ffmpeg_executor import FFmpegExecutor
-from models.models import RenderJob
+from models.models import RenderJob, ProjectMetadata
+from app.utils.errors import ProjectValidationError
+from app.utils.config import settings
 
 
 class RenderService:
@@ -48,6 +50,29 @@ class RenderService:
         logger.info(f"RenderService: Submitting job for project {project_uuid}")
         self._validator.validate_project_exists(db, project_uuid)
 
+        # Narration generation status checks before rendering
+        project = db.query(ProjectMetadata).filter(ProjectMetadata.uuid == project_uuid).first()
+        if project and project.folder:
+            project_file = settings.projects_dir / project.folder / "project.json"
+            if project_file.exists():
+                try:
+                    import json
+                    with open(project_file, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    
+                    content_data = data.get("content", data) if isinstance(data.get("content"), dict) else data
+                    for slot in content_data.get("slots", []):
+                        status = slot.get("narrationStatus")
+                        if status in ["Generating", "Generation Failed"]:
+                            raise ProjectValidationError(
+                                "Export is blocked because AI narration generation is active or has failed on one or more slots.",
+                                f"Slot {slot.get('id')} has invalid narration status: {status}"
+                            )
+                except ProjectValidationError:
+                    raise
+                except Exception as e:
+                    logger.error(f"RenderService: Failed to read project narration status: {e}")
+
         job_id = str(uuid.uuid4())
         db.add(RenderJob(
             id=job_id, project_uuid=project_uuid, status="QUEUED",
@@ -80,6 +105,13 @@ class RenderService:
             # PHASE 1: PREPARING
             self._update_job(db, job, "PREPARING", 5.0, "Loading project configuration...")
             project, project_state, active_slots = self._validator.validate_all(db, job.project_uuid)
+
+            # project_state is the content sub-dict extracted from project.json.
+            # ffmpeg_builder resolves AI narration paths via project_state.get("folder"),
+            # but "folder" lives at the top level of project.json, not inside "content".
+            # Inject it here so the builder can locate voice.wav files correctly.
+            if "folder" not in project_state:
+                project_state["folder"] = project.folder
             
             logger.info(f"RenderService: Found {len(active_slots)} active slots")
             for idx, slot in enumerate(active_slots):

@@ -45,13 +45,17 @@ const moveSelectedOverlay = (dx: number, dy: number) => {
 export const useKeyboardShortcuts = () => {
   useEffect(() => {
     const handleKeyDown = async (e: KeyboardEvent) => {
-      // 1. Check if user is typing in inputs or contenteditable editors
-      const activeEl = document.activeElement;
-      const isEditing = activeEl && (
-        activeEl.tagName === 'INPUT' ||
-        activeEl.tagName === 'TEXTAREA' ||
-        activeEl.getAttribute('contenteditable') === 'true'
-      );
+      const target = e.target as HTMLElement;
+      if (
+        target && (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target.isContentEditable
+        )
+      ) {
+        return;
+      }
 
       // Ctrl + S (Save) - Allowed even when typing
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
@@ -85,7 +89,7 @@ export const useKeyboardShortcuts = () => {
         return;
       }
 
-      if (isEditing) return;
+
 
       // Space (Play / Pause toggle)
       if (e.key === ' ') {

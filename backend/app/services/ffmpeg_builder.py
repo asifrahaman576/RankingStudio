@@ -66,9 +66,40 @@ class FFmpegBuilder:
             inputs_args.extend(["-i", bg_music_path.as_posix()])
             input_files.append(bg_music_path.as_posix())
 
+        # Resolve AI narration inputs
+        project_folder = project_state.get("folder", f"project_{project_state.get('uuid')}")
+        from app.utils.config import settings
+        logger.info(f"FFmpegBuilder: Resolving narration — project_folder='{project_folder}'")
+        
+        narration_inputs = []  # list of (slot_id, Path)
+        narration_input_indices = {}  # map slot_id -> input_idx
+        
+        for clip in clips_overlays:
+            slot_id = clip.get("id")
+            if slot_id:
+                voice_wav = settings.projects_dir / project_folder / "generated" / slot_id / "voice.wav"
+                slots = project_state.get("slots", [])
+                slot = next((s for s in slots if s.get("id") == slot_id), {})
+                narration_text = slot.get("narrationText", "")
+                has_voice = voice_wav.exists()
+                logger.info(
+                    f"FFmpegBuilder: Slot '{slot_id}' — narrationText={bool(narration_text.strip())}, "
+                    f"voice_wav_exists={has_voice}, path='{voice_wav.as_posix()}'"
+                )
+                if narration_text.strip() and has_voice:
+                    narration_inputs.append((slot_id, voice_wav))
+                    
+        # Append AI narration audio tracks to input arguments
+        for slot_id, voice_wav in narration_inputs:
+            input_idx = len(clips_overlays) + (1 if has_music else 0) + len(narration_input_indices)
+            narration_input_indices[slot_id] = input_idx
+            logger.debug(f"FFmpegBuilder: NARRATION INPUT -> '{voice_wav.as_posix()}' (input_idx={input_idx})")
+            inputs_args.extend(["-i", voice_wav.as_posix()])
+            input_files.append(voice_wav.as_posix())
+
         # 3. Map overlay PNG inputs (3 or 4 per clip: ranking list (optional), badge, header, subtitle)
         has_ranking_list = any(clip.get("ranking_list_overlay_path") for clip in clips_overlays)
-        overlay_start_idx = len(clips_overlays) + (1 if has_music else 0)
+        overlay_start_idx = len(clips_overlays) + (1 if has_music else 0) + len(narration_input_indices)
         for clip in clips_overlays:
             if has_ranking_list:
                 ranking_path = clip.get("ranking_list_overlay_path") or clip["badge_overlay_path"]
@@ -82,18 +113,39 @@ class FFmpegBuilder:
                 inputs_args.extend(["-i", p.as_posix()])
                 input_files.append(p.as_posix())
 
-
-
         # 4. Compose structured FilterGraph via specialized builders
         fg = FilterGraph()
         total_video_duration = 0.0
+        music_start_time = 0.0
 
         for idx, clip in enumerate(clips_overlays):
             video_in_label = f"[{idx}:v]"
             audio_in_label = f"[{idx}:a]"
             duration = clip["trim"]["endTime"] - clip["trim"]["startTime"]
-            total_video_duration += duration
             has_audio = clip.get("hasAudio", True)
+            slot_id = clip.get("id")
+
+            # Resolve slot volume presets (backwards-compatible)
+            original_video_volume = 1.0
+            narration_volume = 0.70
+            background_music_volume = 0.35
+            narration_input_label = None
+            
+            if slot_id:
+                slots = project_state.get("slots", [])
+                slot = next((s for s in slots if s.get("id") == slot_id), {})
+                
+                original_video_volume = (
+                    slot.get("originalVideoVolume", 100) / 100.0 
+                    if "originalVideoVolume" in slot 
+                    else slot.get("volume", 1.0)
+                )
+                narration_volume = slot.get("narrationVolume", 70) / 100.0
+                background_music_volume = slot.get("backgroundMusicVolume", 35) / 100.0
+                
+                if slot_id in narration_input_indices:
+                    narr_idx = narration_input_indices[slot_id]
+                    narration_input_label = f"[{narr_idx}:a]"
 
             # Each builder appends its filter step(s) to the FilterGraph object
             fg.video_filters.append(
@@ -102,24 +154,32 @@ class FFmpegBuilder:
             fg.overlay_filters.extend(
                 self._overlay_builder.build(idx, overlay_start_idx, has_ranking_list=has_ranking_list)
             )
+            
+            # Map slot audio mixing
+            m_input_idx = music_input_idx if has_music else -1
             fg.audio_filters.append(
-                self._audio_builder.build(idx, audio_in_label, has_audio, duration)
+                self._audio_builder.build(
+                    idx=idx,
+                    audio_in_label=audio_in_label,
+                    has_audio=has_audio,
+                    duration=duration,
+                    original_video_volume=original_video_volume,
+                    narration_input_label=narration_input_label,
+                    narration_volume=narration_volume,
+                    music_input_idx=m_input_idx,
+                    music_volume=background_music_volume,
+                    music_start_time=music_start_time
+                )
             )
+            
+            total_video_duration += duration
+            music_start_time += duration
 
         fg.concat_filter = self._concat_builder.build(len(clips_overlays))
 
-        # 5. Music mixing (if background music is present)
+        # 5. Music mixing (bypassed for slot-level mixing)
         final_video_label = "[v_concat]"
         final_audio_label = "[a_concat]"
-
-        if has_music:
-            mix_steps = self._audio_builder.build_music_mix(
-                music_input_idx=music_input_idx,
-                music_volume=music_volume,
-                concat_audio_label="[a_concat]"
-            )
-            fg.mix_filters.extend(mix_steps)
-            final_audio_label = "[a_mixed]"
 
         logger.debug(f"FFmpegBuilder: FilterGraph composed: {fg!r}")
 

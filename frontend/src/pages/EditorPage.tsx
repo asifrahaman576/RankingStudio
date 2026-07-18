@@ -430,10 +430,16 @@ export const EditorPage: React.FC = () => {
           <button
             type="button"
             onClick={handleGenerateVideo}
-            disabled={isRenderActive || isRenderLoading}
+            disabled={isRenderActive || isRenderLoading || (project.content?.slots || []).some((s: any) => s.narrationStatus === 'Generating' || s.narrationStatus === 'Generation Failed')}
             className="px-4 py-2 bg-brand-700 hover:bg-brand-600 text-white rounded-lg text-xs font-bold uppercase tracking-wider transition disabled:opacity-40 disabled:cursor-not-allowed shadow-lg shadow-brand-950/20"
           >
-            {isRenderLoading ? "Submitting..." : isRenderActive ? "Rendering Active" : "Generate Video"}
+            {isRenderLoading 
+              ? "Submitting..." 
+              : isRenderActive 
+              ? "Rendering Active" 
+              : (project.content?.slots || []).some((s: any) => s.narrationStatus === 'Generating' || s.narrationStatus === 'Generation Failed')
+              ? "Narration Generating/Failed" 
+              : "Generate Video"}
           </button>
         </div>
       </header>

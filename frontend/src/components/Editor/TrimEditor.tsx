@@ -7,12 +7,33 @@ import { previewPlayer } from '../../services/previewPlayer';
 export const TrimEditor: React.FC = () => {
   const selectedSlotId = useUiStore((state) => state.selectedSlotId);
   const slots = useProjectStore((state) => state.content.slots);
+  const projectUuid = useProjectStore((state) => state.uuid);
   const updateSlot = useProjectStore((state) => state.updateSlot);
 
   const activeSlot = slots.find((s) => s.id === selectedSlotId);
   const [duration, setDuration] = useState<number>(60.0);
   const [loading, setLoading] = useState(false);
   const [playheadTime, setPlayheadTime] = useState(0);
+  const [subtitles, setSubtitles] = useState<{ aiSegments: any[]; videoSegments: any[] }>({ aiSegments: [], videoSegments: [] });
+
+  const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
+
+  useEffect(() => {
+    if (selectedSlotId) {
+      const loadSubs = async () => {
+        try {
+          const res = await fetch(`${API_BASE_URL}/api/projects/${projectUuid}/slots/${selectedSlotId}/subtitles`);
+          if (res.ok) {
+            const data = await res.json();
+            setSubtitles(data);
+          }
+        } catch (e) {
+          console.error(e);
+        }
+      };
+      loadSubs();
+    }
+  }, [selectedSlotId, projectUuid, activeSlot?.narrationStatus]);
 
   const trackRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -238,6 +259,68 @@ export const TrimEditor: React.FC = () => {
       <div className="flex items-center justify-between text-[9px] font-mono text-gray-600 px-0.5">
         <span>Trim: [{startTime.toFixed(2)}s → {endTime.toFixed(2)}s]</span>
         <span className="text-amber-500/80">▶ {playheadTime.toFixed(2)}s</span>
+      </div>
+
+      {/* 3 Visual-Only Tracks (Video, Narration, Subtitles) */}
+      <div className="space-y-2 mt-2 bg-gray-950/40 p-2.5 rounded-lg border border-gray-900">
+        {/* Track 1: Video Track */}
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-[8px] font-mono text-gray-500 uppercase tracking-wider">
+            <span>Video Track</span>
+            <span>Trimmed Range</span>
+          </div>
+          <div className="h-2 bg-gray-900 rounded relative overflow-hidden">
+            {/* Active Trimmed segment */}
+            <div
+              className="absolute h-full bg-blue-500/50 rounded-sm"
+              style={{ left: `${startPct}%`, width: `${endPct - startPct}%` }}
+            />
+          </div>
+        </div>
+
+        {/* Track 2: AI Narration Track */}
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-[8px] font-mono text-gray-500 uppercase tracking-wider">
+            <span>AI Narration</span>
+            <span>{activeSlot?.narrationDuration ? `${activeSlot.narrationDuration.toFixed(1)}s` : '0.0s'}</span>
+          </div>
+          <div className="h-2 bg-gray-900 rounded relative overflow-hidden">
+            {activeSlot?.narrationDuration && activeSlot.narrationDuration > 0 && (
+              <div
+                className="absolute h-full bg-emerald-500/50 rounded-sm"
+                style={{
+                  left: '0%',
+                  width: `${Math.min(100, (activeSlot.narrationDuration / duration) * 100)}%`
+                }}
+              />
+            )}
+          </div>
+        </div>
+
+        {/* Track 3: Subtitles Track */}
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-[8px] font-mono text-gray-500 uppercase tracking-wider">
+            <span>Subtitle Blocks</span>
+            <span>{activeSlot?.narrationStatus === 'Generated' ? (subtitles.aiSegments || []).length : (subtitles.videoSegments || []).length} Segments</span>
+          </div>
+          <div className="h-3 bg-gray-900 rounded relative overflow-hidden">
+            {(activeSlot?.narrationStatus === 'Generated' ? (subtitles.aiSegments || []) : (subtitles.videoSegments || [])).map((seg: any, idx: number) => {
+              const startPctSeg = (seg.start / duration) * 100;
+              const endPctSeg = (seg.end / duration) * 100;
+              const widthPct = Math.max(2, endPctSeg - startPctSeg);
+              return (
+                <div
+                  key={idx}
+                  className="absolute h-full bg-purple-500/40 border-x border-purple-400/60 rounded-sm flex items-center justify-center overflow-hidden"
+                  style={{ left: `${startPctSeg}%`, width: `${widthPct}%` }}
+                  title={seg.text}
+                >
+                  <span className="text-[6px] font-mono text-purple-200 truncate px-0.5">{seg.text}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       </div>
     </div>
   );

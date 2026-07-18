@@ -3,6 +3,7 @@ import { usePreviewStore } from '../../stores/previewStore';
 import { useProjectStore } from '../../stores/projectStore';
 import { previewPlayer } from '../../services/previewPlayer';
 import { OverlayCanvas } from './OverlayCanvas';
+import { MusicPreview } from './MusicPreview';
 
 interface PreviewPlayerProps {
   width?: number;
@@ -64,6 +65,18 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
   // Handle keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      if (
+        target && (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target.isContentEditable
+        )
+      ) {
+        return;
+      }
+
       if (e.code === 'Space') {
         e.preventDefault();
         previewPlayer.togglePlay();
@@ -77,8 +90,27 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  // Get active slot data
+  // Sync volumes during playback; also reload audio src when a new generation completes.
   const activeSlot = slots.find(s => s.id === activeSlotId);
+  const projectUuid = useProjectStore((state) => state.uuid);
+  useEffect(() => {
+    if (videoRef.current && activeSlot) {
+      videoRef.current.volume = (activeSlot.originalVideoVolume !== undefined ? activeSlot.originalVideoVolume : 100) / 100.0;
+    }
+    const audio = (previewPlayer as any).audioEl as HTMLAudioElement | null;
+    if (audio && activeSlot && activeSlot.narrationStatus === 'Generated') {
+      const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
+      const version = activeSlot.voiceUpdatedAt ?? 0;
+      const freshSrc = `${API_BASE_URL}/api/projects/${projectUuid}/slots/${activeSlotId}/audio?v=${version}`;
+      if (audio.src !== freshSrc) {
+        audio.src = freshSrc;
+        audio.load();
+      }
+      audio.volume = (activeSlot.narrationVolume !== undefined ? activeSlot.narrationVolume : 70) / 100.0;
+    }
+  }, [activeSlot?.originalVideoVolume, activeSlot?.narrationVolume, activeSlot?.narrationStatus, activeSlot?.voiceUpdatedAt, activeSlotId, projectUuid]);
+
+  // Get active slot data
   const hasVideo = activeSlot && activeSlot.assetId;
 
   return (
@@ -102,6 +134,8 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
         preload="auto"
         style={{ backgroundColor: '#000' }}
       />
+
+      <MusicPreview />
 
       {/* Overlay canvas for subtitles, badges, header, ranking list */}
       <OverlayCanvas previewHeight={height} />

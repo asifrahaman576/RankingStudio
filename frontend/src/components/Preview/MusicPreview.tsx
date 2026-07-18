@@ -5,14 +5,18 @@ import { usePreviewStore } from '../../stores/previewStore';
 export const MusicPreview: React.FC = () => {
   const music = useProjectStore((state) => state.content.music);
   const isPlaying = usePreviewStore((state) => state.isPlaying);
+  const activeSlotId = usePreviewStore((state) => state.activeSlotId);
+  const slots = useProjectStore((state) => state.content.slots);
+  const activeSlot = slots.find((s) => s.id === activeSlotId);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   // Sync volume changes
   useEffect(() => {
     if (audioRef.current) {
-      audioRef.current.volume = music.volume;
+      const slotBgmVolume = activeSlot?.backgroundMusicVolume !== undefined ? activeSlot.backgroundMusicVolume : 35;
+      audioRef.current.volume = music.volume * (slotBgmVolume / 100.0);
     }
-  }, [music.volume]);
+  }, [music.volume, activeSlot?.backgroundMusicVolume]);
 
   // Sync music source changes
   useEffect(() => {

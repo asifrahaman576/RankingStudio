@@ -21,25 +21,40 @@ export const OverlayCanvas: React.FC<OverlayCanvasProps> = ({ previewHeight }) =
   
   const content = useProjectStore((state) => state.content);
   const activeSlotId = usePreviewStore((state) => state.activeSlotId);
+  const currentTime = usePreviewStore((state) => state.currentTime);
   const slots = useProjectStore((state) => state.content.slots);
+  const projectUuid = useProjectStore((state) => state.uuid);
 
   const [hoveredId, setHoveredId] = useState<OverlayId | null>(null);
+  const [subtitles, setSubtitles] = useState<{ aiSegments: any[]; videoSegments: any[] }>({ aiSegments: [], videoSegments: [] });
+
+  const activeSlot = slots.find((s) => s.id === activeSlotId);
+  const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
 
   useEffect(() => {
     setHoveredId(null);
-  }, [activeSlotId]);
+    if (activeSlotId) {
+      const loadSubs = async () => {
+        try {
+          const res = await fetch(`${API_BASE_URL}/api/projects/${projectUuid}/slots/${activeSlotId}/subtitles`);
+          if (res.ok) {
+            const data = await res.json();
+            setSubtitles(data);
+          }
+        } catch (e) {
+          console.error(e);
+        }
+      };
+      loadSubs();
+    }
+  }, [activeSlotId, projectUuid, activeSlot?.narrationStatus]);
 
   const scale = previewHeight / 1920;
   
   const activeTemplate = TemplateRegistry.get(content.templateId);
   const layout = activeTemplate.resolve(content, activeSlotId, scale);
 
-  // ════════════════════════════════════════════════════════════════════
-  // FIXED: rankNum calculation - cleaner and more reliable
-  // ════════════════════════════════════════════════════════════════════
-  const activeSlot = slots.find((s) => s.id === activeSlotId);
   const rankNum = activeSlot ? parseInt(activeSlot.id.split('-')[1]) : 5;
-  // ════════════════════════════════════════════════════════════════════
 
   const handleMouseDown = useCallback((e: React.MouseEvent, id: OverlayId) => {
     e.preventDefault();
@@ -194,10 +209,34 @@ export const OverlayCanvas: React.FC<OverlayCanvasProps> = ({ previewHeight }) =
       
       {!layout.ranking.visible && wrapDraggable(
         'subtitle',
-        <SubtitleOverlay
-          layout={layout.subtitles[activeSlotId]}
-          text={activeSlot ? activeSlot.subtitle : ''}
-        />
+        (() => {
+          let matchedText = '';
+          const isAIGenerated = activeSlot?.narrationStatus === 'Generated';
+          const narrationDuration = activeSlot?.narrationDuration || 0.0;
+
+          if (isAIGenerated && currentTime <= narrationDuration) {
+            const match = subtitles.aiSegments?.find(
+              (seg: any) => currentTime >= seg.start && currentTime <= seg.end
+            );
+            if (match) {
+              matchedText = match.text;
+            }
+          } else {
+            const match = subtitles.videoSegments?.find(
+              (seg: any) => currentTime >= seg.start && currentTime <= seg.end
+            );
+            if (match) {
+              matchedText = match.text;
+            }
+          }
+
+          return (
+            <SubtitleOverlay
+              layout={layout.subtitles[activeSlotId]}
+              text={matchedText}
+            />
+          );
+        })()
       )}
 
       <div className="absolute inset-0 pointer-events-none z-40">

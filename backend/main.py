@@ -7,9 +7,10 @@ import datetime
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Depends, Request
+from fastapi import FastAPI, HTTPException, Depends, Request, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
 
 from app.utils.config import settings
 from app.utils.logger import logger
@@ -29,7 +30,8 @@ from app.queue.render_queue import render_queue
 from app.services.ffmpeg_builder import FFmpegBuilder
 from app.services.ffmpeg_executor import FFmpegExecutor
 from app.services.project_service import ProjectService
-from database.db import get_db, engine
+from app.services.ai import AzureSpeechService, SubtitleService, AIAssetService, AzureSpeechError
+from database.db import get_db, engine, SessionLocal
 from models.models import Base, AssetCache, RenderJob, ProjectMetadata, DownloadJob
 from sqlalchemy.orm import Session
 
@@ -49,6 +51,27 @@ export_service = ExportService()
 cmd_builder = YtDlpCommandBuilder(settings.yt_dlp_path)
 download_service = DownloadService(provider_service, hash_service, metadata_service, cache_service, cmd_builder)
 project_service = ProjectService()
+
+# Log details before initializing AzureSpeechService
+key_exists = bool(settings.azure_speech_key)
+key_length = len(settings.azure_speech_key)
+from app.utils.config import ENV_FILE
+logger.info(
+    "AzureSpeechService Startup Diagnostics:\n"
+    f"  Current working directory: {os.getcwd()}\n"
+    f"  Resolved .env path: {ENV_FILE.as_posix()}\n"
+    f"  Key exists: {key_exists}\n"
+    f"  Key length: {key_length}\n"
+    f"  Region: {settings.azure_speech_region}"
+)
+
+# Initialize AI Services
+azure_speech_service = AzureSpeechService(
+    subscription_key=settings.azure_speech_key,
+    region=settings.azure_speech_region
+)
+subtitle_service = SubtitleService()
+ai_asset_service = AIAssetService()
 
 # ════════════════════════════════════════════════════════════════════
 # FIXED: Initialize FFmpeg services with proper path
@@ -354,6 +377,42 @@ async def get_download_status(job_id: str, db: Session = Depends(get_db)):
     }
 
 
+@app.get("/projects")
+async def list_projects(db: Session = Depends(get_db)):
+    """List all projects."""
+    projects = db.query(ProjectMetadata).all()
+    return [
+        {
+            "uuid": p.uuid,
+            "name": p.name,
+            "folder": p.folder,
+            "createdAt": p.created_at.isoformat() if p.created_at else None,
+            "updatedAt": p.updated_at.isoformat() if p.updated_at else None,
+            "schemaVersion": p.schema_version
+        }
+        for p in projects
+    ]
+
+@app.get("/projects/{project_uuid}")
+async def get_project(project_uuid: str, db: Session = Depends(get_db)):
+    """Load a project's state by UUID."""
+    project = db.query(ProjectMetadata).filter(ProjectMetadata.uuid == project_uuid).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found in database")
+        
+    project_file = settings.projects_dir / project.folder / "project.json"
+    if not project_file.exists():
+        raise HTTPException(status_code=404, detail="project.json not found on disk")
+        
+    try:
+        with open(project_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data
+    except Exception as e:
+        logger.error(f"Failed to read project JSON: {e}")
+        raise HTTPException(status_code=500, detail="Failed to read project file")
+
+
 @app.post("/projects/save")
 async def save_project(request: Request, db: Session = Depends(get_db)):
     """Save project state."""
@@ -551,6 +610,316 @@ async def download_export(filename: str):
         media_type="video/mp4",
         filename=filename
     )
+
+
+# ── AI Narration and Subtitles Endpoints ─────────────────────────────────────
+
+class SubtitleEditRequest(BaseModel):
+    type: str  # "ai" or "video"
+    index: int
+    text: str
+
+class SlotDuplicationRequest(BaseModel):
+    src_slot_id: str
+    dest_slot_id: str
+
+def _update_slot_status(project_folder: str, slot_id: str, status: str, duration: float = 0.0, error_message: str = None):
+    project_file = settings.projects_dir / project_folder / "project.json"
+    if project_file.exists():
+        try:
+            with open(project_file, "r", encoding="utf-8") as f:
+                proj_data = json.load(f)
+            content_data = proj_data.get("content", proj_data) if isinstance(proj_data.get("content"), dict) else proj_data
+            for s in content_data.get("slots", []):
+                if s.get("id") == slot_id:
+                    s["narrationStatus"] = status
+                    s["narrationDuration"] = duration
+                    if error_message:
+                        s["narrationError"] = error_message
+                    else:
+                        s.pop("narrationError", None)
+                    # When generation succeeds, stamp the voice.wav mtime so the
+                    # frontend can build a unique audio URL for cache-busting.
+                    if status == "Generated":
+                        voice_path = ai_asset_service.get_slot_assets_dir(project_folder, slot_id) / "voice.wav"
+                        if voice_path.exists():
+                            # Use nanosecond mtime for sub-second precision.
+                            # Guarantees a unique cache-busting value even if two
+                            # generations complete within the same wall-clock second.
+                            s["voiceUpdatedAt"] = voice_path.stat().st_mtime_ns
+                        else:
+                            s.pop("voiceUpdatedAt", None)
+                    break
+            with open(project_file, "w", encoding="utf-8") as f:
+                json.dump(proj_data, f, indent=2)
+        except Exception as e:
+            logger.error(f"Failed to update slot status: {e}")
+
+def generate_ai_narration_task(project_uuid: str, project_folder: str, slot_id: str, narration_text: str, local_video_path: str, trim_start: float, trim_duration: float):
+    """Background task to run TTS generation and video audio transcription via Azure Speech."""
+    logger.info(f"Narration request started for slot {slot_id} of project {project_uuid}")
+    db = SessionLocal()
+    try:
+        # Resolve target slot folder: runtime/projects/{project_folder}/generated/{slot_id}/
+        slot_dir = ai_asset_service.get_slot_assets_dir(project_folder, slot_id)
+        slot_dir.mkdir(parents=True, exist_ok=True)
+        
+        voice_path = slot_dir / "voice.wav"
+        ai_sub_path = slot_dir / "ai_subtitles.json"
+        video_sub_path = slot_dir / "video_subtitles.json"
+        
+        # 1. TTS for narration
+        duration_wav = 0.0
+        ai_segments = []
+        if narration_text.strip():
+            logger.info("Starting Azure TTS...")
+            duration_wav, word_timings = azure_speech_service.text_to_speech(narration_text, voice_path)
+            logger.info("TTS finished.")
+            logger.info("voice.wav saved.")
+            
+            ai_segments = subtitle_service.group_words_to_segments(word_timings)
+            
+            logger.info("Verify subtitle_service.save_subtitles() is executed.")
+            subtitle_service.save_subtitles(ai_sub_path, ai_segments)
+            logger.info(f"Subtitle JSON saved. Path: {ai_sub_path.as_posix()}")
+            logger.info("Subtitle generation complete")
+        
+        # 2. Extract and transcribe video original speech
+        video_sub_segments = []
+        if local_video_path and Path(local_video_path).exists():
+            temp_audio = settings.temp_dir / f"stt_temp_{project_uuid}_{slot_id}.wav"
+            temp_audio.parent.mkdir(parents=True, exist_ok=True)
+            if temp_audio.exists():
+                temp_audio.unlink()
+                
+            # Extract mono WAV 16kHz audio using FFmpeg
+            import subprocess
+            ffmpeg_cmd = [
+                settings.ffmpeg_path, "-y",
+                "-ss", f"{trim_start:.3f}",
+                "-t", f"{trim_duration:.3f}",
+                "-i", local_video_path,
+                "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
+                temp_audio.as_posix()
+            ]
+            res = subprocess.run(ffmpeg_cmd, capture_output=True, text=True)
+            if res.returncode == 0 and temp_audio.exists():
+                logger.info("STT started.")
+                words_stt = azure_speech_service.speech_to_text(temp_audio)
+                logger.info("STT finished.")
+                video_sub_segments = subtitle_service.group_words_to_segments(words_stt)
+                subtitle_service.save_subtitles(video_sub_path, video_sub_segments)
+                logger.info(f"STT Subtitle JSON saved. Path: {video_sub_path.as_posix()}")
+                temp_audio.unlink()
+            else:
+                logger.error(f"generate_ai_narration_task: Failed to extract audio. FFmpeg stderr: {res.stderr}")
+                
+        # 3. Mark job as complete
+        logger.info(f"generate_ai_narration_task: AI voice generation complete for slot {slot_id}.")
+        _update_slot_status(project_folder, slot_id, "Generated", duration=round(duration_wav, 2))
+        logger.info("Status updated to Generated")
+        
+    except AzureSpeechError as ase:
+        logger.error(f"generate_ai_narration_task: AzureSpeechError state: {ase.state}, details: {ase.args[0]}")
+        _update_slot_status(project_folder, slot_id, "Generation Failed", error_message=f"{ase.state}\n{ase.args[0]}")
+    except Exception as e:
+        logger.error(f"generate_ai_narration_task failed unexpectedly: {e}")
+        import traceback
+        tb = traceback.format_exc()
+        logger.error(f"Unexpected exception traceback:\n{tb}")
+        _update_slot_status(project_folder, slot_id, "Generation Failed", error_message=f"Speech service unavailable\n{str(e)}")
+    finally:
+        db.close()
+
+@app.post("/api/projects/{project_uuid}/slots/{slot_id}/narration/generate")
+async def generate_narration(project_uuid: str, slot_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    """Trigger background generation of narration and original video subtitles."""
+    logger.info("Narration request received")
+    logger.info(f"Project UUID: {project_uuid}")
+    logger.info(f"Slot ID: {slot_id}")
+    
+    project = db.query(ProjectMetadata).filter(ProjectMetadata.uuid == project_uuid).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+        
+    project_file = settings.projects_dir / project.folder / "project.json"
+    if not project_file.exists():
+        raise HTTPException(status_code=404, detail="project.json not found on disk")
+        
+    try:
+        with open(project_file, "r", encoding="utf-8") as f:
+            proj_data = json.load(f)
+            
+        content_data = proj_data.get("content", proj_data) if isinstance(proj_data.get("content"), dict) else proj_data
+        slot_ids = [s.get("id") for s in content_data.get("slots", []) if s.get("id")]
+
+        # Add logging/printing before narration generation
+        logger.info(f"Project UUID: {project_uuid}")
+        logger.info(f"Loaded project UUID: {proj_data.get('uuid')}")
+        logger.info(f"Requested Slot ID: {slot_id}")
+        logger.info(f"Available Slot IDs: {slot_ids}")
+
+        slot = None
+        for s in content_data.get("slots", []):
+            if s.get("id") == slot_id:
+                slot = s
+                break
+                
+        if not slot:
+            raise HTTPException(status_code=404, detail=f"Slot {slot_id} not found in project")
+            
+        narration_text = slot.get("narrationText", "")
+        local_video_path = slot.get("localPath", "")
+        
+        # Set status to Generating immediately
+        slot["narrationStatus"] = "Generating"
+        slot.pop("narrationError", None)
+        with open(project_file, "w", encoding="utf-8") as f:
+            json.dump(proj_data, f, indent=2)
+            
+        trim = slot.get("trim", {"startTime": 0, "endTime": 6})
+        trim_start = float(trim.get("startTime", 0))
+        trim_end = float(trim.get("endTime", 6))
+        trim_duration = max(0.5, trim_end - trim_start)
+        
+        logger.info("Narration request started")
+        background_tasks.add_task(
+            generate_ai_narration_task,
+            project_uuid,
+            project.folder,
+            slot_id,
+            narration_text,
+            local_video_path,
+            trim_start,
+            trim_duration
+        )
+        
+        return {"status": "started"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to start narration generation: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/projects/{project_uuid}/slots/{slot_id}/subtitles")
+async def get_subtitles(project_uuid: str, slot_id: str, db: Session = Depends(get_db)):
+    """Fetch AI and original video speech subtitles for a slot."""
+    logger.info(f"Polling request received for subtitles. Project: {project_uuid}, Slot: {slot_id}")
+    
+    project = db.query(ProjectMetadata).filter(ProjectMetadata.uuid == project_uuid).first()
+    if not project:
+        logger.warning(f"get_subtitles: Project metadata missing in DB for UUID: {project_uuid}")
+        raise HTTPException(status_code=404, detail="Project not found in database")
+        
+    project_file = settings.projects_dir / project.folder / "project.json"
+    if not project_file.exists():
+        logger.warning(f"get_subtitles: project.json missing on disk at {project_file.as_posix()}")
+        raise HTTPException(status_code=404, detail="project.json missing on disk")
+        
+    try:
+        with open(project_file, "r", encoding="utf-8") as f:
+            proj_data = json.load(f)
+    except Exception as e:
+        logger.error(f"get_subtitles: Failed to read project.json: {e}")
+        raise HTTPException(status_code=500, detail="Failed to read project JSON")
+        
+    content_data = proj_data.get("content", proj_data) if isinstance(proj_data.get("content"), dict) else proj_data
+    slot = None
+    for s in content_data.get("slots", []):
+        if s.get("id") == slot_id:
+            slot = s
+            break
+            
+    if not slot:
+        logger.warning(f"get_subtitles: Slot {slot_id} not found in project.json")
+        raise HTTPException(status_code=404, detail="Slot not found in project")
+        
+    narration_status = slot.get("narrationStatus", "Not Generated")
+    slot_dir = ai_asset_service.get_slot_assets_dir(project.folder, slot_id)
+    ai_sub_path = slot_dir / "ai_subtitles.json"
+    video_sub_path = slot_dir / "video_subtitles.json"
+    
+    ai_exists = ai_sub_path.exists()
+    video_exists = video_sub_path.exists()
+    logger.info(f"get_subtitles: ai_subtitles.json exists: {ai_exists}, video_subtitles.json exists: {video_exists}, narrationStatus: {narration_status}")
+    
+    if narration_status == "Generating":
+        logger.info(f"get_subtitles: Narration generation is still active for slot {slot_id}. Returning 202.")
+        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status": "Generating",
+                "aiSegments": [],
+                "videoSegments": []
+            }
+        )
+        
+    if not ai_exists and not video_exists:
+        logger.warning(f"get_subtitles: Both subtitle files missing for slot {slot_id} of project {project_uuid}")
+        raise HTTPException(status_code=404, detail="Subtitle files do not exist")
+        
+    ai_segments = subtitle_service.load_subtitles(ai_sub_path) if ai_exists else []
+    video_segments = subtitle_service.load_subtitles(video_sub_path) if video_exists else []
+    
+    return {
+        "status": "Generated" if narration_status == "Generated" else narration_status,
+        "aiSegments": ai_segments,
+        "videoSegments": video_segments
+    }
+
+@app.get("/api/projects/{project_uuid}/slots/{slot_id}/audio")
+async def get_slot_audio(project_uuid: str, slot_id: str, db: Session = Depends(get_db)):
+    """Stream generated narration audio (voice.wav) for a slot."""
+    project = db.query(ProjectMetadata).filter(ProjectMetadata.uuid == project_uuid).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+        
+    slot_dir = ai_asset_service.get_slot_assets_dir(project.folder, slot_id)
+    voice_wav = slot_dir / "voice.wav"
+    if not voice_wav.exists():
+        raise HTTPException(status_code=404, detail="Narration audio not generated yet")
+        
+    return FileResponse(
+        voice_wav,
+        media_type="audio/wav",
+        filename="voice.wav",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+    )
+
+@app.put("/api/projects/{project_uuid}/slots/{slot_id}/subtitles")
+async def edit_subtitles(project_uuid: str, slot_id: str, request: SubtitleEditRequest, db: Session = Depends(get_db)):
+    """Modify subtitle text for a specific segment index inside the JSON generated asset."""
+    project = db.query(ProjectMetadata).filter(ProjectMetadata.uuid == project_uuid).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+        
+    slot_dir = ai_asset_service.get_slot_assets_dir(project.folder, slot_id)
+    filename = "ai_subtitles.json" if request.type == "ai" else "video_subtitles.json"
+    sub_path = slot_dir / filename
+    
+    if not sub_path.exists():
+        raise HTTPException(status_code=404, detail="Subtitle file does not exist")
+        
+    success = subtitle_service.update_segment_text(sub_path, request.index, request.text)
+    if not success:
+        raise HTTPException(status_code=400, detail="Invalid segment index")
+        
+    return {"status": "ok"}
+
+@app.post("/api/projects/{project_uuid}/slots/duplicate")
+async def duplicate_slot_assets(project_uuid: str, request: SlotDuplicationRequest, db: Session = Depends(get_db)):
+    """Duplicate generated AI narration and subtitle assets from one slot to another."""
+    project = db.query(ProjectMetadata).filter(ProjectMetadata.uuid == project_uuid).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+        
+    try:
+        ai_asset_service.duplicate_slot(project.folder, request.src_slot_id, request.dest_slot_id)
+        return {"status": "ok"}
+    except Exception as e:
+        logger.error(f"Failed to duplicate slot assets: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 # ── Error Handlers ──────────────────────────────────────────────────────────

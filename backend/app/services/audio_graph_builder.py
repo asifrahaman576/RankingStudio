@@ -1,58 +1,56 @@
-from typing import List
-from app.services.audio_service import AudioService
-
-
 class AudioGraphBuilder:
     """Builds FFmpeg audio filter strings per clip segment and music mix.
     Delegates primitive filter fragment construction to AudioService.
     """
 
-    def __init__(self):
-        self._audio_service = AudioService()
-
-    def build(self, idx: int, audio_in_label: str, has_audio: bool, duration: float) -> str:
-        """Build the audio processing filter chain for a single clip segment.
-
-        Args:
-            idx: Zero-based clip index.
-            audio_in_label: FFmpeg input pad label, e.g. '[0:a]'.
-            has_audio: True if the source clip has a real audio track.
-            duration: Clip duration in seconds (used for silent track length).
-
-        Returns:
-            A single FFmpeg filter step string ending in [a_final_{idx}].
+    def build(self, idx: int, audio_in_label: str, has_audio: bool, duration: float,
+              original_video_volume: float, narration_input_label: str, narration_volume: float,
+              music_input_idx: int, music_volume: float, music_start_time: float) -> str:
+        """Build the audio mixing filter chain for a single slot segment.
+        
+        This mixes original video audio (or silence), AI narration audio (if present),
+        and background music segment (if present), applying their respective volumes.
         """
+        # 1. Resolve original video audio (scaled by original_video_volume)
         if has_audio:
-            # volume + loudnorm + resample normalization for concat compatibility
-            return (
-                f"{audio_in_label}volume=1.0,loudnorm,"
-                f"aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo[a_final_{idx}]"
-            )
+            orig_step = f"{audio_in_label}volume={original_video_volume}[orig_vol_{idx}]"
         else:
-            # Generate silent audio of matching duration so concat succeeds
-            return (
-                f"anullsrc=channel_layout=stereo:sample_rate=48000,"
-                f"atrim=end={duration:.3f},"
-                f"aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo[a_final_{idx}]"
+            orig_step = f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=end={duration:.3f}[orig_vol_{idx}]"
+            
+        steps = [orig_step]
+        mix_inputs = [f"[orig_vol_{idx}]"]
+        
+        # 2. Resolve AI narration (scaled by narration_volume, trimmed to clip duration)
+        if narration_input_label:
+            narr_step = f"{narration_input_label}volume={narration_volume},atrim=end={duration:.3f}[narr_vol_{idx}]"
+            steps.append(narr_step)
+            mix_inputs.append(f"[narr_vol_{idx}]")
+            
+        # 3. Resolve background music segment (trimmed and scaled by backgroundMusicVolume)
+        if music_input_idx >= 0:
+            music_end_time = music_start_time + duration
+            music_step = (
+                f"[{music_input_idx}:a]atrim=start={music_start_time:.3f}:end={music_end_time:.3f},"
+                f"volume={music_volume}[music_seg_{idx}]"
             )
+            steps.append(music_step)
+            mix_inputs.append(f"[music_seg_{idx}]")
+            
+        # 4. Mix using amix
+        if len(mix_inputs) > 1:
+            inputs_str = "".join(mix_inputs)
+            mix_step = f"{inputs_str}amix=inputs={len(mix_inputs)}:duration=first[a_mixed_{idx}]"
+            steps.append(mix_step)
+            final_mix_label = f"[a_mixed_{idx}]"
+        else:
+            final_mix_label = f"[orig_vol_{idx}]"
+            
+        # 5. Format and resample to standard output requirements
+        format_step = (
+            f"{final_mix_label}aresample=48000,"
+            f"aformat=sample_rates=48000:channel_layouts=stereo[a_final_{idx}]"
+        )
+        steps.append(format_step)
+        
+        return ";".join(steps)
 
-    def build_music_mix(
-        self,
-        music_input_idx: int,
-        music_volume: float,
-        concat_audio_label: str = "[a_concat]"
-    ) -> List[str]:
-        """Build background music volume + amix filter steps.
-
-        Args:
-            music_input_idx: FFmpeg input index for the music file.
-            music_volume: Volume multiplier for the background music (0.0-1.0).
-            concat_audio_label: Label of the concatenated clip audio stream.
-
-        Returns:
-            List of FFmpeg filter step strings: [volume step, amix step].
-        """
-        return [
-            f"[{music_input_idx}:a]volume={music_volume}[music_vol]",
-            f"{concat_audio_label}[music_vol]amix=inputs=2:duration=first:dropout_transition=2[a_mixed]"
-        ]

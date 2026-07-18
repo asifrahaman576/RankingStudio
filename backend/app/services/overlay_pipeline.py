@@ -93,6 +93,7 @@ class OverlayPipeline:
             )
 
             clips_overlays.append({
+                "id": slot_id,
                 "localPath": slot["localPath"],
                 "trim": slot["trim"],
                 "crop": slot.get("crop", {"mode": "center", "xOffset": 0, "yOffset": 0, "zoom": 1.0}),

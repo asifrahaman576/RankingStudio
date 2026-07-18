@@ -6,6 +6,7 @@ import { useUiStore } from '../../stores/uiStore';
 import type { AssetCache } from '../../types/project';
 import { previewPlayer } from '../../services/previewPlayer';
 import { pollingService } from '../../services/pollingService';
+import { saveCurrentProject } from '../../services/projectService';
 
 interface ClipSlotProps {
   slot: SlotType;
@@ -17,6 +18,8 @@ interface ClipSlotProps {
 export const ClipSlot: React.FC<ClipSlotProps> = ({ slot, isSelected, assets, onAssignAsset }) => {
   const setSelectedSlotId = useUiStore((state) => state.setSelectedSlotId);
   const updateSlot = useProjectStore((state) => state.updateSlot);
+  const projectUuid = useProjectStore((state) => state.uuid);
+  const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
   
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -31,6 +34,41 @@ export const ClipSlot: React.FC<ClipSlotProps> = ({ slot, isSelected, assets, on
       setActiveJobs(jobs);
     });
   }, []);
+
+  useEffect(() => {
+    let intervalId: any = null;
+    if (slot.narrationStatus === 'Generating') {
+      const fetchStatus = async () => {
+        try {
+          const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}`);
+          if (res.ok) {
+            const data = await res.json();
+            const slotsList = data.content?.slots || data.slots || [];
+            const matchingSlot = slotsList.find((s: any) => s.id === slot.id);
+            if (matchingSlot) {
+              if (matchingSlot.narrationStatus !== 'Generating') {
+                updateSlot(slot.id, {
+                  narrationStatus: matchingSlot.narrationStatus,
+                  narrationDuration: matchingSlot.narrationDuration,
+                  narrationError: matchingSlot.narrationError,
+                  // voiceUpdatedAt is written by the backend when status = Generated.
+                  // Pass it through directly — no frontend version arithmetic.
+                  voiceUpdatedAt: matchingSlot.voiceUpdatedAt
+                });
+              }
+            }
+          }
+        } catch (e) {
+          console.error(e);
+        }
+      };
+      fetchStatus();
+      intervalId = setInterval(fetchStatus, 2000);
+    }
+    return () => {
+      if (intervalId) clearInterval(intervalId);
+    };
+  }, [slot.narrationStatus, slot.id, projectUuid]);
 
   const activeCount = activeJobs.filter(
     (j) => j.status !== 'COMPLETED' && j.status !== 'FAILED'
@@ -57,7 +95,13 @@ export const ClipSlot: React.FC<ClipSlotProps> = ({ slot, isSelected, assets, on
   });
   // ════════════════════════════════════════════════════════════════════
 
-  const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
+
+  const errorParts = slot.narrationError ? slot.narrationError.split('\n') : [];
+  const errorTitle = errorParts[0] || 'Service Error';
+  const errorDetail = errorParts.slice(1).join('\n') || '';
+
+  const duplicateSlot = useProjectStore((state) => state.duplicateSlot);
+  const clipDuration = (slot.trim?.endTime || 6.0) - (slot.trim?.startTime || 0.0);
   const rankNum = slot.id.split('-')[1];
   const badgeUrl = slot.rankBadge ? `${API_BASE_URL}/assets/badges/${slot.rankBadge}` : '';
   
@@ -255,7 +299,199 @@ export const ClipSlot: React.FC<ClipSlotProps> = ({ slot, isSelected, assets, on
                 className="w-full text-[10px] rounded bg-gray-955 border border-gray-900 px-2 py-1 text-gray-350 focus:outline-none focus:border-brand-800 transition"
               />
             </div>
-            {/* ════════════════════════════════════════════════════════════════════ */}
+            {/* AI Narration Block */}
+            <div className="space-y-2.5 p-2.5 rounded-lg border border-gray-900/60 bg-gray-955/35">
+              <div className="flex items-center justify-between">
+                <span className="text-[9px] font-bold text-gray-400 uppercase tracking-wider font-mono">AI Narration</span>
+                
+                {/* Generation Status Badge */}
+                <div className="flex items-center space-x-1.5 font-mono text-[8px] font-bold">
+                  {slot.narrationStatus === 'Generating' && (
+                    <span className="text-amber-400 animate-pulse uppercase">Generating...</span>
+                  )}
+                  {slot.narrationStatus === 'Generated' && (
+                    <span className="text-emerald-500 uppercase">Generated</span>
+                  )}
+                  {slot.narrationStatus === 'Out of Date' && (
+                    <span className="text-amber-500 uppercase">Out of Date</span>
+                  )}
+                  {slot.narrationStatus === 'Generation Failed' && (
+                    <span className="text-red-555 uppercase" title={slot.narrationError || 'Unknown Error'}>
+                      Failed: {errorTitle}
+                    </span>
+                  )}
+                  {(!slot.narrationStatus || slot.narrationStatus === 'Not Generated') && (
+                    <span className="text-gray-555 uppercase">Not Generated</span>
+                  )}
+                </div>
+              </div>
+
+              {/* Narration Text input */}
+              <div className="space-y-0.5">
+                <textarea
+                  value={slot.narrationText || ''}
+                  onClick={(e) => e.stopPropagation()}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    const prevStatus = slot.narrationStatus;
+                    const newStatus = prevStatus === 'Generated' ? 'Out of Date' : prevStatus;
+                    updateSlot(slot.id, { 
+                      narrationText: value,
+                      narrationStatus: newStatus
+                    });
+                  }}
+                  placeholder="Enter narration text script..."
+                  className="w-full text-[10px] rounded bg-gray-955 border border-gray-900 px-2.5 py-1.5 text-gray-300 focus:outline-none focus:border-brand-800 transition resize-none h-14"
+                />
+              </div>
+
+              {/* Warnings and duration checks */}
+              {slot.narrationDuration !== undefined && slot.narrationDuration > 0 && (
+                <div className="flex items-center justify-between font-mono text-[8px] text-gray-505">
+                  <span>Voice Duration: {slot.narrationDuration.toFixed(1)}s</span>
+                  <span>Clip Duration: {clipDuration.toFixed(1)}s</span>
+                </div>
+              )}
+              {slot.narrationDuration !== undefined && slot.narrationDuration > clipDuration && (
+                <div className="text-[8.5px] font-bold text-red-550 font-mono animate-pulse">
+                  ⚠ Narration ({slot.narrationDuration.toFixed(1)}s) exceeds clip ({clipDuration.toFixed(1)}s)!
+                </div>
+              )}
+
+              {/* Generate Button */}
+              <button
+                type="button"
+                disabled={slot.narrationStatus === 'Generating' || !slot.narrationText?.trim()}
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  updateSlot(slot.id, { narrationStatus: 'Generating', narrationError: undefined });
+                  try {
+                    await saveCurrentProject();
+                    const res = await fetch(`${API_BASE_URL}/api/projects/${projectUuid}/slots/${slot.id}/narration/generate`, {
+                      method: 'POST'
+                    });
+                    if (!res.ok) {
+                      const errData = await res.json().catch(() => ({}));
+                      const detailMsg = errData.detail || 'Service Error';
+                      updateSlot(slot.id, {
+                        narrationStatus: 'Generation Failed',
+                        narrationError: `Speech service unavailable\n${detailMsg}`
+                      });
+                    }
+                  } catch (err) {
+                    updateSlot(slot.id, {
+                      narrationStatus: 'Generation Failed',
+                      narrationError: 'Network connection failed\nFailed to send request. Check your internet connection.'
+                    });
+                  }
+                }}
+                className={`w-full py-1.5 rounded text-[9px] font-mono font-bold uppercase transition tracking-wider border ${
+                  slot.narrationStatus === 'Generating'
+                    ? 'bg-amber-955/15 border-amber-900/30 text-amber-500 cursor-not-allowed'
+                    : !slot.narrationText?.trim()
+                    ? 'bg-gray-950 border-gray-900 text-gray-650 cursor-not-allowed'
+                    : 'bg-brand-950 border-brand-850 hover:bg-brand-900 text-brand-400 hover:text-brand-300'
+                }`}
+              >
+                {slot.narrationStatus === 'Generating' ? 'Generating Voice...' : 'Generate Voice & Subtitles'}
+              </button>
+
+              {slot.narrationStatus === 'Generation Failed' && (
+                <div className="p-2 rounded bg-red-950/20 border border-red-900/30 text-[9px] leading-normal text-red-400 font-sans space-y-0.5">
+                  <div className="font-bold text-red-300">{errorTitle}</div>
+                  {errorDetail && <div className="text-[8.5px] text-red-405/80 font-mono whitespace-pre-wrap">{errorDetail}</div>}
+                </div>
+              )}
+
+              {/* Volumes block */}
+              <div className="space-y-1.5 pt-1.5 border-t border-gray-900/30">
+                <span className="text-[8px] text-gray-500 uppercase tracking-wider block font-mono">Audio Volumes</span>
+                
+                {/* Narration Voice volume */}
+                <div className="flex items-center space-x-2 text-[8px] font-mono">
+                  <span className="w-16 text-gray-450">AI Narration</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={slot.narrationVolume !== undefined ? slot.narrationVolume : 70}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      updateSlot(slot.id, { narrationVolume: parseInt(e.target.value) });
+                    }}
+                    className="flex-1 accent-brand-500 h-1 bg-gray-900 rounded-lg appearance-none cursor-pointer"
+                  />
+                  <span className="w-6 text-right text-gray-400">{slot.narrationVolume !== undefined ? slot.narrationVolume : 70}%</span>
+                </div>
+
+                {/* Original Video volume */}
+                <div className="flex items-center space-x-2 text-[8px] font-mono">
+                  <span className="w-16 text-gray-450">Video Sound</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={slot.originalVideoVolume !== undefined ? slot.originalVideoVolume : 100}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      updateSlot(slot.id, { originalVideoVolume: parseInt(e.target.value) });
+                    }}
+                    className="flex-1 accent-brand-500 h-1 bg-gray-900 rounded-lg appearance-none cursor-pointer"
+                  />
+                  <span className="w-6 text-right text-gray-400">{slot.originalVideoVolume !== undefined ? slot.originalVideoVolume : 100}%</span>
+                </div>
+
+                {/* Background Music volume */}
+                <div className="flex items-center space-x-2 text-[8px] font-mono">
+                  <span className="w-16 text-gray-455">Music Track</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={slot.backgroundMusicVolume !== undefined ? slot.backgroundMusicVolume : 35}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      updateSlot(slot.id, { backgroundMusicVolume: parseInt(e.target.value) });
+                    }}
+                    className="flex-1 accent-brand-500 h-1 bg-gray-900 rounded-lg appearance-none cursor-pointer"
+                  />
+                  <span className="w-6 text-right text-gray-400">{slot.backgroundMusicVolume !== undefined ? slot.backgroundMusicVolume : 35}%</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Duplication Dropdown */}
+            <div className="flex justify-between items-center text-[9px] font-mono text-gray-500 pt-1 border-t border-gray-900/40">
+              <span>Slot Operations</span>
+              <div className="relative group">
+                <button
+                  type="button"
+                  onClick={(e) => e.stopPropagation()}
+                  className="px-2 py-0.5 rounded bg-gray-955 border border-gray-900 text-gray-400 hover:text-gray-200 transition"
+                >
+                  DUPLICATE TO...
+                </button>
+                <div className="hidden group-hover:block absolute bottom-full right-0 mb-1 w-24 bg-gray-955 border border-gray-900 rounded shadow-xl py-1 z-20">
+                  {['slot-1', 'slot-2', 'slot-3', 'slot-4', 'slot-5']
+                    .filter((id) => id !== slot.id)
+                    .map((targetId) => (
+                      <button
+                        key={targetId}
+                        type="button"
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          if (window.confirm(`Duplicate this slot to Slot ${targetId.split('-')[1]}?`)) {
+                            await duplicateSlot(slot.id, targetId);
+                          }
+                        }}
+                        className="w-full px-2 py-1 text-left text-[9px] text-gray-300 hover:bg-gray-900 hover:text-white transition uppercase font-mono"
+                      >
+                        Slot {targetId.split('-')[1]}
+                      </button>
+                    ))}
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       ) : slot.assetId && !assetMeta ? (

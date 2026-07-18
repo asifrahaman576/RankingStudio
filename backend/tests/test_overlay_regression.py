@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 os.chdir(str(Path(__file__).parent.parent))
 
 from database.db import SessionLocal
-from models.models import RenderJob
+from models.models import RenderJob, ProjectMetadata
 from app.services.render_service import RenderService
 from app.utils.config import settings
 
@@ -74,6 +74,27 @@ def test_overlay_regression():
             ffmpeg_builder=ffmpeg_builder,
             executor=ffmpeg_executor
         )
+
+        # Reset narration status to prevent blockage in regression test
+        project_meta = db.query(ProjectMetadata).filter(ProjectMetadata.uuid == project_uuid).first()
+        if project_meta and project_meta.folder:
+            f_paths = [
+                projects_dir / project_meta.folder / "project.json",
+                projects_dir / folders[0].name / "project.json"
+            ]
+            for f_path in f_paths:
+                if f_path.exists():
+                    try:
+                        with open(f_path, "r", encoding="utf-8") as f_in:
+                            proj_d = json.load(f_in)
+                        c_d = proj_d.get("content", proj_d) if isinstance(proj_d.get("content"), dict) else proj_d
+                        for slot in c_d.get("slots", []):
+                            if slot.get("narrationStatus") in ["Generating", "Generation Failed"]:
+                                slot["narrationStatus"] = "Not Generated"
+                        with open(f_path, "w", encoding="utf-8") as f_out:
+                            json.dump(proj_d, f_out, indent=2)
+                    except Exception as e:
+                        print(f"Failed to reset narration status for {f_path}: {e}")
 
         # 4. Trigger production render job
         print("Submitting render job...")

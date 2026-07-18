@@ -29,6 +29,18 @@ export interface ClipSlot {
   rankText?: string;
   rankTitle?: string;
   narrationText?: string;
+  narrationStatus?: 'Not Generated' | 'Generating' | 'Generated' | 'Out of Date' | 'Generation Failed';
+  narrationError?: string;
+  narrationVolume?: number;
+  originalVideoVolume?: number;
+  backgroundMusicVolume?: number;
+  narrationDuration?: number;
+  /** Unix timestamp (seconds) of the voice.wav file at generation time.
+   *  Written by the backend on every successful generation; used as a
+   *  cache-busting query parameter in the audio URL.  The backend is the
+   *  single source of truth — this value survives app reloads and is
+   *  consistent across multiple browser tabs. */
+  voiceUpdatedAt?: number;
 }
 
 export interface HeaderSettings {

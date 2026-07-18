@@ -56,10 +56,9 @@ class RenderCompiler:
         logger.info(f"RenderCompiler: Render plan created with {len(plan.input_files)} input files")
         logger.info(f"RenderCompiler: Output file: {plan.output_file}")
 
-        # Determine expected output stream labels based on music presence
+        # Music is now mixed per-slot during AudioGraphBuilder.build(), so the
+        # concat output always uses [a_concat] as the final audio label.
         output_mappings = ["[v_concat]", "[a_concat]"]
-        if audio_config.has_music:
-            output_mappings = ["[v_concat]", "[a_mixed]"]
 
         # Structural validation of the compiled filter graph
         self._validator.validate_all(

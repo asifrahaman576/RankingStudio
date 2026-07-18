@@ -6,6 +6,16 @@ from pydantic_settings import BaseSettings
 from pydantic import Field
 
 
+from dotenv import load_dotenv
+
+# Resolve project root and environment file path
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+ENV_FILE = PROJECT_ROOT / ".env"
+
+# Load environment variables from .env explicitly
+load_dotenv(ENV_FILE)
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
@@ -19,6 +29,8 @@ class Settings(BaseSettings):
     cache_directory: Path = Field(default=Path("runtime/cache"), description="Cache directory path relative to project root or absolute")
     autosave_interval: int = Field(default=300, description="Autosave interval in seconds")
     default_bitrate: str = Field(default="12000k", description="Default rendering bitrate")
+    azure_speech_key: str = Field(default="", description="Azure AI Speech subscription key")
+    azure_speech_region: str = Field(default="", description="Azure AI Speech region")
 
     @property
     def runtime_dir(self) -> Path:
@@ -217,8 +229,9 @@ class Settings(BaseSettings):
     cache_max_size_mb: int = Field(default=500, description="Cache max size in MB")
 
     class Config:
-        env_file = ".env"
+        env_file = ENV_FILE.as_posix()
         env_file_encoding = "utf-8"
+        extra = "ignore"
 
 
 # ── Singleton ────────────────────────────────────────────────────────────────

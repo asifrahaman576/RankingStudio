@@ -10,7 +10,15 @@ function debugLog(...args: any[]) {
 
 class PreviewPlayerService {
   private videoEl: HTMLVideoElement | null = null;
+  private audioEl: HTMLAudioElement | null = null;
   private timer: number | null = null;
+
+  private getAudioEl(): HTMLAudioElement {
+    if (!this.audioEl) {
+      this.audioEl = new Audio();
+    }
+    return this.audioEl;
+  }
 
   registerVideoElement(el: HTMLVideoElement | null) {
     this.videoEl = el;
@@ -28,6 +36,12 @@ class PreviewPlayerService {
       this.videoEl.removeEventListener('error', this.handleVideoError);
     }
     this.videoEl = null;
+    if (this.audioEl) {
+      this.audioEl.pause();
+      this.audioEl.removeAttribute('src');
+      this.audioEl.load();
+    }
+    this.audioEl = null;
     this.stopTimer();
   }
 
@@ -76,22 +90,38 @@ class PreviewPlayerService {
 
     usePreviewStore.getState().setActiveSlotId(targetSlotId);
 
-    if (this.videoEl) {
+    const video = this.videoEl;
+    if (video) {
       const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
       const videoSrc = `${API_BASE_URL}/api/preview/videos/${targetSlot.assetId}`;
       
-      if (this.videoEl.src !== videoSrc) {
-        this.videoEl.src = videoSrc;
-        this.videoEl.load();
+      if (video.src !== videoSrc) {
+        video.src = videoSrc;
+        video.load();
       }
       
-      this.videoEl.currentTime = targetSlot.trim.startTime;
+      video.currentTime = targetSlot.trim.startTime;
+      video.volume = (targetSlot.originalVideoVolume !== undefined ? targetSlot.originalVideoVolume : 100) / 100.0;
       usePreviewStore.getState().setCurrentTime(targetSlot.trim.startTime);
 
-      this.videoEl.play()
+      video.play()
         .then(() => {
           usePreviewStore.getState().setPlaying(true);
           this.startTimer();
+          
+          if (targetSlot && targetSlot.narrationStatus === 'Generated') {
+            const audio = this.getAudioEl();
+            const projectUuid = useProjectStore.getState().uuid;
+            const version = targetSlot.voiceUpdatedAt ?? 0;
+            const audioSrc = `${API_BASE_URL}/api/projects/${projectUuid}/slots/${targetSlot.id}/audio?v=${version}`;
+            // Always update src and reload — voiceUpdatedAt is unique per generation
+            // (voice.wav mtime from the backend) and busts both memory and disk cache.
+            audio.src = audioSrc;
+            audio.load();
+            audio.volume = (targetSlot.narrationVolume !== undefined ? targetSlot.narrationVolume : 70) / 100.0;
+            audio.currentTime = Math.max(0, video.currentTime - targetSlot.trim.startTime);
+            audio.play().catch(console.error);
+          }
         })
         .catch((err) => {
           console.error('PreviewPlayer: Play failed', err);
@@ -105,6 +135,9 @@ class PreviewPlayerService {
       this.videoEl.pause();
       usePreviewStore.getState().setPlaying(false);
       this.stopTimer();
+    }
+    if (this.audioEl) {
+      this.audioEl.pause();
     }
   }
 
@@ -121,6 +154,12 @@ class PreviewPlayerService {
     if (this.videoEl) {
       this.videoEl.currentTime = time;
       usePreviewStore.getState().setCurrentTime(time);
+    }
+    const slots = useProjectStore.getState().content.slots;
+    const activeId = usePreviewStore.getState().activeSlotId;
+    const slot = slots.find(s => s.id === activeId);
+    if (slot && this.audioEl) {
+      this.audioEl.currentTime = Math.max(0, time - slot.trim.startTime);
     }
   }
 
@@ -154,6 +193,11 @@ class PreviewPlayerService {
           this.videoEl.removeAttribute('src');
           this.videoEl.load();
         }
+        if (this.audioEl) {
+          this.audioEl.pause();
+          this.audioEl.removeAttribute('src');
+          this.audioEl.load();
+        }
         usePreviewStore.getState().setCurrentTime(0);
         return;
       }
@@ -165,23 +209,44 @@ class PreviewPlayerService {
 
     usePreviewStore.getState().setActiveSlotId(slotId);
 
-    if (this.videoEl) {
+    const video = this.videoEl;
+    if (video) {
       const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
       const videoSrc = `${API_BASE_URL}/api/preview/videos/${slot.assetId}`;
       
-      if (this.videoEl.src !== videoSrc) {
-        this.videoEl.src = videoSrc;
-        this.videoEl.load();
+      if (video.src !== videoSrc) {
+        video.src = videoSrc;
+        video.load();
       }
       
-      this.videoEl.currentTime = slot.trim.startTime;
+      video.currentTime = slot.trim.startTime;
+      video.volume = (slot.originalVideoVolume !== undefined ? slot.originalVideoVolume : 100) / 100.0;
       usePreviewStore.getState().setCurrentTime(slot.trim.startTime);
 
+      const projectUuid = useProjectStore.getState().uuid;
+      const audio = this.getAudioEl();
+      if (slot.narrationStatus === 'Generated') {
+        const version = slot.voiceUpdatedAt ?? 0;
+        const audioSrc = `${API_BASE_URL}/api/projects/${projectUuid}/slots/${slotId}/audio?v=${version}`;
+        // Always update src and reload — voiceUpdatedAt is unique per generation.
+        audio.src = audioSrc;
+        audio.load();
+        audio.volume = (slot.narrationVolume !== undefined ? slot.narrationVolume : 70) / 100.0;
+        audio.currentTime = 0;
+      } else {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      }
+
       if (autoPlay) {
-        this.videoEl.play()
+        video.play()
           .then(() => {
             usePreviewStore.getState().setPlaying(true);
             this.startTimer();
+            if (slot.narrationStatus === 'Generated') {
+              audio.play().catch(console.error);
+            }
           })
           .catch(console.error);
       }
